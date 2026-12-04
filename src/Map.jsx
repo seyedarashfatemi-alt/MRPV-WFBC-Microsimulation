@@ -1,6 +1,19 @@
 import { useRef, useEffect, useState } from 'react';
 import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
+import {
+  indexLinkGeometries,
+  aggregateFlowBundle,
+  edgeVolumesToGeoJSON,
+  linkVolumesToGeoJSON,
+  pathCountForLots,
+  sumMatchingPathVolume,
+  parseZonesLots,
+  buildZoneLabelGeoJSON,
+  lotsForZoneSelection,
+  buildHourlyIntervals,
+  resolveIntervalIndexes,
+} from './flowBundle.js';
 
 mapboxgl.accessToken =
   'pk.eyJ1IjoiYXJhc2hjYyIsImEiOiJjbWhqeDFicjIxaHoyMmtxM3A1anphZG5vIn0.Hc43_oK4F3uS1k-LASpBMg';
@@ -11,6 +24,8 @@ const ProjectsMap = ({ onLogout, userEmail }) => {
   const customLayersDataRef = useRef({ links: null, movements: null });
   const nodeMarkersRef = useRef([]);
   const lastZoomRef = useRef(null);
+  const linkGeomIndexRef = useRef(new Map());
+  const zoneMarkersRef = useRef([]);
   const [linksGeoJSON, setLinksGeoJSON] = useState(null);
   const [allMovements, setAllMovements] = useState(null);
   const [timeIntervals, setTimeIntervals] = useState([]);
@@ -20,8 +35,34 @@ const ProjectsMap = ({ onLogout, userEmail }) => {
   const [timePeriod, setTimePeriod] = useState('AM');
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [showColoredTurns, setShowColoredTurns] = useState(false); // Toggle for colored turn lines and labels
+  const [showTurnVolumes, setShowTurnVolumes] = useState(true); // HTML turn-volume boxes
+  const [showFlowVolumeLabels, setShowFlowVolumeLabels] = useState(true); // numbers on flow-bundle lines
   const BASE_URL = (import.meta.env.BASE_URL || '/').replace(/([^/])$/, '$1/');
   const [selectedScenario, setSelectedScenario] = useState('opt4a');
+
+  // Flow bundle (Vissim .weg / .bew)
+  const [showFlowBundle, setShowFlowBundle] = useState(false);
+  const [flowBundleData, setFlowBundleData] = useState(null);
+  const [flowBundleLoading, setFlowBundleLoading] = useState(false);
+  const [flowFromZone, setFlowFromZone] = useState('all');
+  const [flowToZone, setFlowToZone] = useState('all');
+  const [flowInterval, setFlowInterval] = useState('all');
+  const [flowMode, setFlowMode] = useState('od'); // 'od' | 'network'
+  const [flowBundleStats, setFlowBundleStats] = useState({
+    links: 0,
+    totalVol: 0,
+    paths: 0,
+    selectedLinkVols: {},
+    selectLinkBaseVol: null,
+  });
+  const [zoneInfo, setZoneInfo] = useState(null);
+  const [showZoneLabels, setShowZoneLabels] = useState(false);
+  const [showLatentDemand, setShowLatentDemand] = useState(false);
+  const [selectedFlowLinks, setSelectedFlowLinks] = useState([]); // multi select-link
+  const [linkSelectMode, setLinkSelectMode] = useState('and'); // 'and' | 'or'
+  const [showSelectLinkPercent, setShowSelectLinkPercent] = useState(false);
+  const showTurnVolumesRef = useRef(true);
+  const showFlowBundleRef = useRef(false);
 
 // Update file paths to handle three scenarios
 const linksFile = selectedScenario === 'base'
@@ -73,6 +114,93 @@ const nodePMFile = selectedScenario === 'base'
     if (count > 0) {
       console.log(`🗑️ Cleared ${count} marker(s)`);
     }
+  };
+
+  const clearZoneMarkers = () => {
+    zoneMarkersRef.current.forEach((m) => m.remove());
+    zoneMarkersRef.current = [];
+  };
+
+  /**
+   * Zone badges at O/D connector ends. Optional red latent text under the
+   * zone number (same marker / same place).
+   */
+  const updateZoneMarkers = (zoneGeo, { showNumbers, showLatent, latentByZone }) => {
+    const map = mapRef.current;
+    clearZoneMarkers();
+    if (!map || !zoneGeo?.features?.length) return;
+    if (!showNumbers && !showLatent) return;
+
+    const latentShownForZone = new Set();
+
+    zoneGeo.features.forEach((f) => {
+      const [lng, lat] = f.geometry.coordinates;
+      const role = f.properties.ROLE;
+      const zoneNo = f.properties.ZONE;
+      const label = f.properties.LABEL;
+      const border = role === 'origin' ? '#7c3aed' : '#2563eb';
+      const latent = latentByZone?.get(zoneNo) ?? 0;
+      // Latent once per zone — prefer origin connector; skip duplicates
+      const showThisLatent =
+        showLatent &&
+        latent > 0 &&
+        !latentShownForZone.has(zoneNo) &&
+        (role === 'origin' ||
+          !zoneGeo.features.some(
+            (other) => other.properties.ZONE === zoneNo && other.properties.ROLE === 'origin'
+          ));
+      if (showThisLatent) latentShownForZone.add(zoneNo);
+      if (!showNumbers && !showThisLatent) return;
+
+      const latentLabel = String(Math.round(latent * 10) / 10);
+      const el = document.createElement('div');
+      el.title = `Zone ${zoneNo} (${role})${showThisLatent ? ` — latent ${latentLabel}` : ''}`;
+      el.style.cssText = [
+        'display:flex',
+        'flex-direction:column',
+        'align-items:center',
+        'gap:2px',
+        'pointer-events:auto',
+        'user-select:none',
+      ].join(';');
+
+      if (showNumbers) {
+        const badge = document.createElement('div');
+        badge.textContent = label;
+        badge.style.cssText = [
+          'min-width:36px',
+          'height:28px',
+          'padding:0 6px',
+          'display:flex',
+          'align-items:center',
+          'justify-content:center',
+          'background:#ffffff',
+          `border:3px solid ${border}`,
+          'border-radius:4px',
+          'color:#111827',
+          'font:700 14px/1 Arial,sans-serif',
+          'box-shadow:0 1px 4px rgba(0,0,0,0.35)',
+        ].join(';');
+        el.appendChild(badge);
+      }
+
+      if (showThisLatent) {
+        const latEl = document.createElement('div');
+        latEl.textContent = latentLabel;
+        latEl.style.cssText = [
+          'color:#dc2626',
+          'font:700 13px/1 Arial,sans-serif',
+          'text-shadow:-1px -1px 0 #fff,1px -1px 0 #fff,-1px 1px 0 #fff,1px 1px 0 #fff',
+          'white-space:nowrap',
+        ].join(';');
+        el.appendChild(latEl);
+      }
+
+      const marker = new mapboxgl.Marker({ element: el, anchor: 'center' })
+        .setLngLat([lng, lat])
+        .addTo(map);
+      zoneMarkersRef.current.push(marker);
+    });
   };
 
   const buildTurnBoxElement = ({ left = 0, through = 0, throughs = null, right = 0, rotationAngle = null }) => {
@@ -236,6 +364,11 @@ const nodePMFile = selectedScenario === 'base'
     
     // Always clear existing markers first
     clearNodeMarkers();
+
+    if (!showTurnVolumesRef.current) {
+      console.log('⏸️ Turning movement volumes hidden');
+      return;
+    }
     
     // If below zoom threshold, don't create markers
     if (currentZoom < minZoom) {
@@ -1134,6 +1267,437 @@ const nodePMFile = selectedScenario === 'base'
     }
   }, [showColoredTurns, mapLoaded]);
 
+  // Toggle HTML turning-movement volume boxes
+  useEffect(() => {
+    showTurnVolumesRef.current = showTurnVolumes;
+    if (!mapLoaded || !mapRef.current) return;
+    const feats = customLayersDataRef.current?.movements?.features;
+    if (showTurnVolumes && feats) {
+      updateNodeMarkers(feats);
+    } else {
+      clearNodeMarkers();
+    }
+  }, [showTurnVolumes, mapLoaded]);
+
+  // Keep link geometry index for flow-bundle drawing
+  useEffect(() => {
+    if (!linksGeoJSON) {
+      linkGeomIndexRef.current = new Map();
+      return;
+    }
+    linkGeomIndexRef.current = indexLinkGeometries(linksGeoJSON);
+  }, [linksGeoJSON]);
+
+  // Latent demand is Opt4a-only
+  useEffect(() => {
+    if (selectedScenario !== 'opt4a') setShowLatentDemand(false);
+  }, [selectedScenario]);
+
+  // Load zone↔lot mapping + DEMLATENT (Opt4a AM/PM exports)
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      if (selectedScenario !== 'opt4a') {
+        setZoneInfo(null);
+        return;
+      }
+      const file =
+        timePeriod === 'AM'
+          ? `${BASE_URL}data/Zones_Lots_AM_opt4a.txt`
+          : `${BASE_URL}data/Zones_Lots_PM_opt4a.txt`;
+      try {
+        const res = await fetch(file);
+        if (!res.ok) throw new Error(`${file} not found`);
+        const text = await res.text();
+        if (cancelled) return;
+        setZoneInfo(parseZonesLots(text));
+      } catch (err) {
+        console.error('Zones_Lots load error:', err);
+        if (!cancelled) setZoneInfo(null);
+      }
+    };
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [BASE_URL, timePeriod, selectedScenario]);
+
+  // Load flow-bundle JSON (Opt4a AM/PM from .weg/.bew)
+  useEffect(() => {
+    if (selectedScenario !== 'opt4a') {
+      setFlowBundleData(null);
+      return;
+    }
+    let cancelled = false;
+    const load = async () => {
+      setFlowBundleLoading(true);
+      try {
+        const file =
+          timePeriod === 'AM'
+            ? `${BASE_URL}data/flowbundle_AM_opt4a.json`
+            : `${BASE_URL}data/flowbundle_PM_opt4a.json`;
+        const res = await fetch(file);
+        if (!res.ok) throw new Error(`Flow bundle file not found: ${file}`);
+        const json = await res.json();
+        if (cancelled) return;
+        setFlowBundleData(json);
+        setFlowFromZone('all');
+        setFlowToZone('all');
+        setFlowInterval('all');
+      } catch (err) {
+        console.error('Flow bundle load error:', err);
+        if (!cancelled) setFlowBundleData(null);
+      } finally {
+        if (!cancelled) setFlowBundleLoading(false);
+      }
+    };
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedScenario, timePeriod, BASE_URL]);
+
+  // Draw / update flow-bundle + zone label layers
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+
+    const ensureLayers = () => {
+      if (!map.getSource('flow-bundle')) {
+        map.addSource('flow-bundle', {
+          type: 'geojson',
+          data: { type: 'FeatureCollection', features: [] },
+        });
+      }
+      if (!map.getLayer('flow-bundle-lines')) {
+        map.addLayer({
+          id: 'flow-bundle-lines',
+          type: 'line',
+          source: 'flow-bundle',
+          layout: {
+            'line-cap': 'round',
+            'line-join': 'round',
+          },
+          paint: {
+            'line-color': '#15803d',
+            'line-width': 4,
+            'line-opacity': 0.85,
+          },
+        });
+      }
+      if (!map.getLayer('flow-bundle-labels')) {
+        map.addLayer({
+          id: 'flow-bundle-labels',
+          type: 'symbol',
+          source: 'flow-bundle',
+          layout: {
+            'symbol-placement': 'line-center',
+            'text-field': ['get', 'VOL_LABEL'],
+            'text-size': 18,
+            'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
+            'text-allow-overlap': true,
+            'text-ignore-placement': true,
+            'symbol-z-order': 'source',
+          },
+          paint: {
+            'text-color': '#111827',
+            'text-halo-color': '#ffffff',
+            'text-halo-width': 2.5,
+            'text-halo-blur': 0.5,
+          },
+        });
+      }
+      // Remove any leftover Mapbox zone layers from earlier attempts
+      ['zone-label-text', 'zone-label-badge', 'zone-label-hit', 'zone-label-circles'].forEach((id) => {
+        if (map.getLayer(id)) map.removeLayer(id);
+      });
+      if (map.getSource('zone-labels')) {
+        try { map.removeSource('zone-labels'); } catch (_) { /* ignore */ }
+      }
+    };
+
+    const clearBundle = () => {
+      const src = map.getSource('flow-bundle');
+      if (src) src.setData({ type: 'FeatureCollection', features: [] });
+      if (map.getLayer('flow-bundle-lines')) {
+        map.setLayoutProperty('flow-bundle-lines', 'visibility', 'none');
+      }
+      if (map.getLayer('flow-bundle-labels')) {
+        map.setLayoutProperty('flow-bundle-labels', 'visibility', 'none');
+      }
+      setFlowBundleStats({
+        links: 0,
+        totalVol: 0,
+        paths: 0,
+        selectedLinkVols: {},
+        selectLinkBaseVol: null,
+      });
+    };
+
+    // Selected-link highlight (supports multiple)
+    if (!map.getSource('selected-flow-link')) {
+      map.addSource('selected-flow-link', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+    }
+    if (!map.getLayer('selected-flow-link-line')) {
+      map.addLayer({
+        id: 'selected-flow-link-line',
+        type: 'line',
+        source: 'selected-flow-link',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#7c3aed',
+          'line-width': 10,
+          'line-opacity': 0.9,
+        },
+      });
+    } else {
+      map.setPaintProperty('selected-flow-link-line', 'line-color', '#7c3aed');
+    }
+
+    ensureLayers();
+
+    // Zone numbers + latent (red) at the same O/D badge positions
+    // Latent toggle lives under Display Options (works without Flow Bundle on)
+    if (
+      zoneInfo &&
+      linkGeomIndexRef.current.size > 0 &&
+      (showZoneLabels || (showLatentDemand && selectedScenario === 'opt4a'))
+    ) {
+      const zoneGeo = buildZoneLabelGeoJSON(zoneInfo, linkGeomIndexRef.current);
+      const latentByZone = new Map(
+        (zoneInfo.zones || []).map((z) => [z.no, Number(z.demLatent) || 0])
+      );
+      updateZoneMarkers(zoneGeo, {
+        showNumbers: showZoneLabels,
+        showLatent: showLatentDemand && selectedScenario === 'opt4a',
+        latentByZone,
+      });
+    } else {
+      clearZoneMarkers();
+    }
+
+    // Highlight all selected link geometries
+    const selSrc = map.getSource('selected-flow-link');
+    if (selSrc) {
+      if (showFlowBundle && selectedFlowLinks.length > 0) {
+        const features = [];
+        for (const linkNo of selectedFlowLinks) {
+          const coords = linkGeomIndexRef.current.get(Number(linkNo));
+          if (!coords) continue;
+          const isMulti = Array.isArray(coords?.[0]?.[0]);
+          features.push({
+            type: 'Feature',
+            geometry: {
+              type: isMulti ? 'MultiLineString' : 'LineString',
+              coordinates: coords,
+            },
+            properties: { LINKNO: Number(linkNo) },
+          });
+        }
+        selSrc.setData({ type: 'FeatureCollection', features });
+        if (map.getLayer('selected-flow-link-line')) {
+          map.setLayoutProperty('selected-flow-link-line', 'visibility', 'visible');
+          try { map.moveLayer('selected-flow-link-line'); } catch (_) { /* ignore */ }
+        }
+      } else {
+        selSrc.setData({ type: 'FeatureCollection', features: [] });
+        if (map.getLayer('selected-flow-link-line')) {
+          map.setLayoutProperty('selected-flow-link-line', 'visibility', 'none');
+        }
+      }
+    }
+
+    if (!showFlowBundle || !flowBundleData) {
+      clearBundle();
+      return;
+    }
+
+    map.setLayoutProperty('flow-bundle-lines', 'visibility', 'visible');
+    map.setLayoutProperty(
+      'flow-bundle-labels',
+      'visibility',
+      showFlowVolumeLabels ? 'visible' : 'none'
+    );
+    // Keep volume numbers big and above other map layers
+    try {
+      if (map.getLayer('flow-bundle-lines')) map.moveLayer('flow-bundle-lines');
+      if (map.getLayer('flow-bundle-labels')) {
+        map.setLayoutProperty('flow-bundle-labels', 'text-size', 18);
+        map.setPaintProperty('flow-bundle-labels', 'text-halo-width', 2.5);
+        map.moveLayer('flow-bundle-labels');
+      }
+      if (map.getLayer('selected-flow-link-line')) map.moveLayer('selected-flow-link-line');
+    } catch (_) { /* ignore */ }
+
+    const fromLots = lotsForZoneSelection(zoneInfo, flowFromZone);
+    const toLots = lotsForZoneSelection(zoneInfo, flowToZone);
+    const hourlyIntervals = buildHourlyIntervals(flowBundleData.intervals);
+    const intervalIndexes = resolveIntervalIndexes(flowInterval, hourlyIntervals);
+
+    // Select-link: path-based for paths matching selected links (AND/OR)
+    const useSelectLink = selectedFlowLinks.length > 0;
+    const pathFilter = {
+      fromLots: useSelectLink ? 'all' : fromLots,
+      toLots: useSelectLink ? 'all' : toLots,
+      intervalIndexes,
+      viaLinks: useSelectLink ? selectedFlowLinks : null,
+      viaMode: linkSelectMode,
+    };
+    const linkVol = useSelectLink || flowMode === 'od'
+      ? aggregateFlowBundle(flowBundleData, pathFilter)
+      : null;
+
+    const selectLinkBaseVol = useSelectLink
+      ? sumMatchingPathVolume(flowBundleData, pathFilter)
+      : null;
+
+    const geo = useSelectLink || flowMode === 'od'
+      ? linkVolumesToGeoJSON(linkVol, linkGeomIndexRef.current, {
+          percentBase:
+            useSelectLink && showSelectLinkPercent && selectLinkBaseVol > 0
+              ? selectLinkBaseVol
+              : null,
+          percentOnly: useSelectLink && showSelectLinkPercent,
+        })
+      : edgeVolumesToGeoJSON(
+          flowBundleData,
+          intervalIndexes,
+          linkGeomIndexRef.current
+        );
+    map.getSource('flow-bundle').setData(geo);
+
+    // Thickness relative to volumes in the current bundle
+    const maxVol = geo.features.reduce(
+      (m, f) => Math.max(m, f.properties.VOL || 0),
+      0
+    );
+    const volScale = Math.max(maxVol, 1);
+    if (map.getLayer('flow-bundle-lines')) {
+      map.setPaintProperty('flow-bundle-lines', 'line-width', [
+        'interpolate',
+        ['linear'],
+        ['get', 'VOL'],
+        0, 1.5,
+        volScale * 0.1, 4,
+        volScale * 0.25, 8,
+        volScale * 0.5, 14,
+        volScale * 0.75, 20,
+        volScale, 28,
+      ]);
+      map.setPaintProperty('flow-bundle-lines', 'line-color', '#15803d');
+    }
+
+    const selectedLinkVols = {};
+    if (useSelectLink && linkVol) {
+      for (const linkNo of selectedFlowLinks) {
+        selectedLinkVols[linkNo] = Math.round(linkVol.get(Number(linkNo)) || 0);
+      }
+    }
+    const totalVol = geo.features.reduce((s, f) => s + (f.properties.VOL || 0), 0);
+    const paths =
+      useSelectLink || flowMode === 'od'
+        ? pathCountForLots(
+            flowBundleData,
+            useSelectLink ? 'all' : fromLots,
+            useSelectLink ? 'all' : toLots,
+            useSelectLink ? selectedFlowLinks : null,
+            linkSelectMode
+          )
+        : 0;
+    setFlowBundleStats({
+      links: geo.features.length,
+      totalVol: Math.round(totalVol),
+      paths,
+      selectedLinkVols,
+      selectLinkBaseVol:
+        selectLinkBaseVol == null ? null : Math.round(selectLinkBaseVol),
+    });
+
+  }, [
+    showFlowBundle,
+    showFlowVolumeLabels,
+    showZoneLabels,
+    showLatentDemand,
+    selectedScenario,
+    showSelectLinkPercent,
+    flowBundleData,
+    flowFromZone,
+    flowToZone,
+    flowInterval,
+    flowMode,
+    selectedFlowLinks,
+    linkSelectMode,
+    mapLoaded,
+    linksGeoJSON,
+    zoneInfo,
+  ]);
+
+  // Click links to multi-select (paths must use ALL selected links)
+  useEffect(() => {
+    showFlowBundleRef.current = showFlowBundle;
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+
+    const onClick = (e) => {
+      if (!showFlowBundleRef.current) return;
+      const layers = ['flow-bundle-lines', 'links-line', 'selected-flow-link-line']
+        .filter((id) => map.getLayer(id));
+      if (!layers.length) return;
+      const pad = 6;
+      const bbox = [
+        [e.point.x - pad, e.point.y - pad],
+        [e.point.x + pad, e.point.y + pad],
+      ];
+      const feats = map.queryRenderedFeatures(bbox, { layers });
+      if (!feats.length) return;
+
+      let linkNo = null;
+      for (const f of feats) {
+        const p = f.properties || {};
+        if (p.LINKNO != null) {
+          linkNo = Number(p.LINKNO);
+          break;
+        }
+        if (p['$LINK:NO'] != null) {
+          linkNo = Number(p['$LINK:NO']);
+          break;
+        }
+      }
+      if (linkNo == null || !Number.isFinite(linkNo)) return;
+
+      // Toggle link in / out of multi-selection
+      setSelectedFlowLinks((prev) => (
+        prev.includes(linkNo)
+          ? prev.filter((n) => n !== linkNo)
+          : [...prev, linkNo]
+      ));
+      e.preventDefault();
+    };
+
+    const onMove = (e) => {
+      if (!showFlowBundleRef.current) {
+        map.getCanvas().style.cursor = '';
+        return;
+      }
+      const layers = ['flow-bundle-lines', 'links-line', 'selected-flow-link-line']
+        .filter((id) => map.getLayer(id));
+      if (!layers.length) return;
+      const feats = map.queryRenderedFeatures(e.point, { layers });
+      map.getCanvas().style.cursor = feats.length ? 'pointer' : '';
+    };
+
+    map.on('click', onClick);
+    map.on('mousemove', onMove);
+    return () => {
+      map.off('click', onClick);
+      map.off('mousemove', onMove);
+      map.getCanvas().style.cursor = '';
+    };
+  }, [mapLoaded, showFlowBundle]);
+
   useEffect(() => {
     if (!mapRef.current || !allMovements || !mapLoaded) return;
 
@@ -1440,6 +2004,439 @@ const nodePMFile = selectedScenario === 'base'
             />
             <span>Show Colored Turns & Labels</span>
           </label>
+          <label style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            cursor: 'pointer',
+            fontSize: '14px',
+            marginTop: '8px',
+          }}>
+            <input
+              type="checkbox"
+              checked={showTurnVolumes}
+              onChange={(e) => setShowTurnVolumes(e.target.checked)}
+              style={{
+                width: '18px',
+                height: '18px',
+                cursor: 'pointer'
+              }}
+            />
+            <span>Show turning movement volumes</span>
+          </label>
+          <label style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            cursor: selectedScenario === 'opt4a' ? 'pointer' : 'not-allowed',
+            fontSize: '14px',
+            marginTop: '8px',
+            opacity: selectedScenario === 'opt4a' ? 1 : 0.5,
+          }}>
+            <input
+              type="checkbox"
+              checked={showLatentDemand && selectedScenario === 'opt4a'}
+              disabled={selectedScenario !== 'opt4a'}
+              onChange={(e) => setShowLatentDemand(e.target.checked)}
+              style={{
+                width: '18px',
+                height: '18px',
+                cursor: selectedScenario === 'opt4a' ? 'pointer' : 'not-allowed',
+              }}
+            />
+            <span style={{ color: selectedScenario === 'opt4a' ? '#dc2626' : '#666' }}>
+              Show latent demand (Opt4a)
+            </span>
+          </label>
+        </div>
+
+        <div style={{
+          background: 'white',
+          padding: '12px 15px',
+          borderRadius: '8px',
+          boxShadow: '0 2px 10px rgba(0,0,0,0.2)',
+          maxWidth: '260px',
+        }}>
+          <h3 style={{
+            margin: '0 0 10px 0',
+            fontSize: '14px',
+            fontWeight: 'bold',
+            color: '#333',
+          }}>
+            Flow Bundle
+          </h3>
+          <label style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            cursor: selectedScenario === 'opt4a' ? 'pointer' : 'not-allowed',
+            fontSize: '13px',
+            marginBottom: '10px',
+            opacity: selectedScenario === 'opt4a' ? 1 : 0.5,
+          }}>
+            <input
+              type="checkbox"
+              checked={showFlowBundle}
+              disabled={selectedScenario !== 'opt4a'}
+              onChange={(e) => {
+                const on = e.target.checked;
+                setShowFlowBundle(on);
+                // Flow bundle view starts with turn boxes off; user can re-enable manually
+                if (on) setShowTurnVolumes(false);
+                if (!on) setSelectedFlowLinks([]);
+              }}
+              style={{ width: '16px', height: '16px' }}
+            />
+            <span>Show flow bundle (Opt4a)</span>
+          </label>
+
+          {selectedScenario !== 'opt4a' && (
+            <div style={{ fontSize: '12px', color: '#888', marginBottom: '8px' }}>
+              Available for Option 4a only (uses .weg / .bew).
+            </div>
+          )}
+
+          {showFlowBundle && selectedScenario === 'opt4a' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {flowBundleLoading && (
+                <div style={{ fontSize: '12px', color: '#666' }}>Loading paths…</div>
+              )}
+              {!flowBundleLoading && !flowBundleData && (
+                <div style={{ fontSize: '12px', color: '#b91c1c' }}>
+                  Flow bundle JSON missing. Run convert_flow_bundles.py.
+                </div>
+              )}
+              {flowBundleData && (
+                <>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setFlowMode('od')}
+                      style={{
+                        flex: 1,
+                        padding: '6px',
+                        fontSize: '12px',
+                        border: '1px solid #ddd',
+                        borderRadius: '4px',
+                        cursor: 'pointer',
+                        background: flowMode === 'od' ? '#1A5A7A' : 'white',
+                        color: flowMode === 'od' ? 'white' : '#333',
+                        fontWeight: flowMode === 'od' ? 'bold' : 'normal',
+                      }}
+                    >
+                      OD paths
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFlowMode('network')}
+                      style={{
+                        flex: 1,
+                        padding: '6px',
+                        fontSize: '12px',
+                        border: '1px solid #ddd',
+                        borderRadius: '4px',
+                        cursor: 'pointer',
+                        background: flowMode === 'network' ? '#C44E1A' : 'white',
+                        color: flowMode === 'network' ? 'white' : '#333',
+                        fontWeight: flowMode === 'network' ? 'bold' : 'normal',
+                      }}
+                    >
+                      Network (.bew)
+                    </button>
+                  </div>
+
+                  {flowMode === 'od' && (
+                    <>
+                      <label style={{ fontSize: '12px', color: '#555' }}>
+                        From zone
+                        <select
+                          value={flowFromZone}
+                          onChange={(e) => setFlowFromZone(e.target.value)}
+                          style={{
+                            display: 'block',
+                            width: '100%',
+                            marginTop: '4px',
+                            padding: '6px',
+                            borderRadius: '4px',
+                            border: '1px solid #ddd',
+                            fontSize: '13px',
+                          }}
+                        >
+                          <option value="all">All origin zones</option>
+                          {(zoneInfo?.zones || [])
+                            .filter((z) =>
+                              z.lots.some((lot) => flowBundleData.parkingLots.includes(lot))
+                            )
+                            .map((z) => (
+                            <option key={`from-z-${z.no}`} value={z.no}>
+                              Zone {z.no}{z.name && z.name !== String(z.no) ? ` (${z.name})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label style={{ fontSize: '12px', color: '#555' }}>
+                        To zone
+                        <select
+                          value={flowToZone}
+                          onChange={(e) => setFlowToZone(e.target.value)}
+                          style={{
+                            display: 'block',
+                            width: '100%',
+                            marginTop: '4px',
+                            padding: '6px',
+                            borderRadius: '4px',
+                            border: '1px solid #ddd',
+                            fontSize: '13px',
+                          }}
+                        >
+                          <option value="all">All destination zones</option>
+                          {(zoneInfo?.zones || [])
+                            .filter((z) =>
+                              z.lots.some((lot) => flowBundleData.parkingLots.includes(lot))
+                            )
+                            .map((z) => (
+                            <option key={`to-z-${z.no}`} value={z.no}>
+                              Zone {z.no}{z.name && z.name !== String(z.no) ? ` (${z.name})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+
+                  <label style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                    color: '#555',
+                    padding: '6px 8px',
+                    background: '#f8fafc',
+                    borderRadius: '4px',
+                    border: '1px solid #e2e8f0',
+                  }}>
+                    <input
+                      type="checkbox"
+                      checked={showZoneLabels}
+                      onChange={(e) => setShowZoneLabels(e.target.checked)}
+                      style={{ width: '14px', height: '14px' }}
+                    />
+                    <span>Show zone numbers</span>
+                  </label>
+
+                  <label style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                    color: '#555',
+                  }}>
+                    <input
+                      type="checkbox"
+                      checked={showFlowVolumeLabels}
+                      onChange={(e) => setShowFlowVolumeLabels(e.target.checked)}
+                      style={{ width: '14px', height: '14px' }}
+                    />
+                    <span>Show flow bundle volume labels</span>
+                  </label>
+
+                  <label style={{ fontSize: '12px', color: '#555' }}>
+                    Time interval (hourly)
+                    <select
+                      value={flowInterval}
+                      onChange={(e) => setFlowInterval(e.target.value)}
+                      style={{
+                        display: 'block',
+                        width: '100%',
+                        marginTop: '4px',
+                        padding: '6px',
+                        borderRadius: '4px',
+                        border: '1px solid #ddd',
+                        fontSize: '13px',
+                      }}
+                    >
+                      <option value="all">All hours</option>
+                      {buildHourlyIntervals(flowBundleData.intervals).map((iv) => (
+                        <option key={iv.id} value={iv.id}>
+                          {iv.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div style={{
+                    fontSize: '12px',
+                    color: '#555',
+                    background: '#f5f3ff',
+                    borderRadius: '4px',
+                    padding: '8px',
+                    border: '1px solid #ddd6fe',
+                  }}>
+                    <div style={{ fontWeight: 600, marginBottom: '4px', color: '#5b21b6' }}>
+                      Select links
+                    </div>
+                    <div style={{ marginBottom: '6px' }}>
+                      Click links to add/remove. Selected links highlight in purple.
+                    </div>
+                    <div style={{ display: 'flex', gap: '6px', marginBottom: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={() => setLinkSelectMode('and')}
+                        style={{
+                          flex: 1,
+                          padding: '5px',
+                          fontSize: '12px',
+                          border: '1px solid #ddd',
+                          borderRadius: '4px',
+                          cursor: 'pointer',
+                          background: linkSelectMode === 'and' ? '#7c3aed' : 'white',
+                          color: linkSelectMode === 'and' ? 'white' : '#333',
+                          fontWeight: linkSelectMode === 'and' ? 'bold' : 'normal',
+                        }}
+                      >
+                        AND
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLinkSelectMode('or')}
+                        style={{
+                          flex: 1,
+                          padding: '5px',
+                          fontSize: '12px',
+                          border: '1px solid #ddd',
+                          borderRadius: '4px',
+                          cursor: 'pointer',
+                          background: linkSelectMode === 'or' ? '#7c3aed' : 'white',
+                          color: linkSelectMode === 'or' ? 'white' : '#333',
+                          fontWeight: linkSelectMode === 'or' ? 'bold' : 'normal',
+                        }}
+                      >
+                        OR
+                      </button>
+                    </div>
+                    <div style={{ marginBottom: '6px', color: '#6b7280', fontSize: '11px' }}>
+                      {linkSelectMode === 'and'
+                        ? 'AND: paths must use every selected link'
+                        : 'OR: paths that use any selected link'}
+                    </div>
+                    <label style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      cursor: selectedFlowLinks.length ? 'pointer' : 'not-allowed',
+                      fontSize: '12px',
+                      color: selectedFlowLinks.length ? '#555' : '#9ca3af',
+                      marginBottom: '8px',
+                      opacity: selectedFlowLinks.length ? 1 : 0.7,
+                    }}>
+                      <input
+                        type="checkbox"
+                        checked={showSelectLinkPercent}
+                        disabled={selectedFlowLinks.length === 0}
+                        onChange={(e) => setShowSelectLinkPercent(e.target.checked)}
+                        style={{ width: '14px', height: '14px' }}
+                      />
+                      <span>Show volume as % of selected traffic</span>
+                    </label>
+                    {selectedFlowLinks.length > 0 ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {flowBundleStats.selectLinkBaseVol != null && (
+                          <div style={{ marginBottom: '4px' }}>
+                            Selected traffic:{' '}
+                            <strong>{flowBundleStats.selectLinkBaseVol.toLocaleString()}</strong>
+                          </div>
+                        )}
+                        {selectedFlowLinks.map((linkNo) => {
+                          const abs = flowBundleStats.selectedLinkVols?.[linkNo];
+                          const base = flowBundleStats.selectLinkBaseVol;
+                          const pct =
+                            abs != null && base > 0
+                              ? Math.round((abs / base) * 1000) / 10
+                              : null;
+                          return (
+                          <div
+                            key={linkNo}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: '6px',
+                            }}
+                          >
+                            <span>
+                              Link <strong>{linkNo}</strong>
+                              {abs != null && (
+                                <>
+                                  {' '}— {abs.toLocaleString()}
+                                  {showSelectLinkPercent && pct != null && <> ({pct}%)</>}
+                                </>
+                              )}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedFlowLinks((prev) => prev.filter((n) => n !== linkNo))
+                              }
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                cursor: 'pointer',
+                                color: '#5b21b6',
+                                fontSize: '12px',
+                                padding: '0 2px',
+                              }}
+                              title="Remove link"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                          );
+                        })}
+                        <div>
+                          Paths ({linkSelectMode.toUpperCase()}): {flowBundleStats.paths}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedFlowLinks([])}
+                          style={{
+                            marginTop: '4px',
+                            padding: '5px 8px',
+                            fontSize: '12px',
+                            border: '1px solid #ddd',
+                            borderRadius: '4px',
+                            background: 'white',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Clear selection
+                        </button>
+                      </div>
+                    ) : (
+                      <div style={{ color: '#78716c' }}>No links selected</div>
+                    )}
+                  </div>
+
+                  <div style={{
+                    fontSize: '12px',
+                    color: '#444',
+                    background: '#f8fafc',
+                    borderRadius: '4px',
+                    padding: '8px',
+                    border: '1px solid #e2e8f0',
+                  }}>
+                    <div>{flowMode === 'network' && selectedFlowLinks.length === 0 ? 'Edges' : 'Links'} drawn: {flowBundleStats.links}</div>
+                    <div>Total volume: {flowBundleStats.totalVol.toLocaleString()}</div>
+                    {(flowMode === 'od' || selectedFlowLinks.length > 0) && (
+                      <div>Matching paths: {flowBundleStats.paths}</div>
+                    )}
+                  </div>
+
+                </>
+              )}
+            </div>
+          )}
         </div>
         
         {/* Turn Types legend hidden */}
