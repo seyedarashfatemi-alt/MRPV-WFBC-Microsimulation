@@ -362,7 +362,8 @@ function edgePolyline(links, linkGeomIndex) {
  * Avoids painting the same edge volume onto every link in LINKSEQ and
  * then summing shared links (which caused double-counting at junctions).
  */
-export function edgeVolumesToGeoJSON(bundle, intervalIndexes, linkGeomIndex) {
+export function edgeVolumesToGeoJSON(bundle, intervalIndexes, linkGeomIndex, opts = {}) {
+  const { percentBase = null, percentOnly = false } = opts;
   const features = [];
   if (!bundle?.edgeCosts || !bundle?.edges) {
     return { type: 'FeatureCollection', features };
@@ -375,13 +376,20 @@ export function edgeVolumesToGeoJSON(bundle, intervalIndexes, linkGeomIndex) {
     const coords = edgePolyline(edge?.links, linkGeomIndex);
     if (!coords) continue;
     const rounded = Math.round(vol);
+    let label = String(rounded);
+    let pct = null;
+    if (percentBase != null && percentBase > 0) {
+      pct = Math.round((vol / percentBase) * 1000) / 10;
+      label = percentOnly ? `${pct}%` : `${rounded} (${pct}%)`;
+    }
     features.push({
       type: 'Feature',
       geometry: { type: 'LineString', coordinates: coords },
       properties: {
         EDGENO: Number(edgeNo),
         VOL: Math.round(vol * 10) / 10,
-        VOL_LABEL: String(rounded),
+        VOL_PCT: pct,
+        VOL_LABEL: label,
       },
     });
   }
@@ -532,6 +540,10 @@ export function sumMatchingPathVolume(bundle, filter) {
 /** Resolve zone selection to lot set */
 export function lotsForZoneSelection(zoneInfo, zoneSel) {
   if (zoneSel === 'all') return 'all';
+  if (typeof zoneSel === 'string' && zoneSel.startsWith('lot:')) {
+    const lotNo = Number(zoneSel.slice(4));
+    return Number.isFinite(lotNo) ? new Set([lotNo]) : new Set();
+  }
   const zoneNo = Number(zoneSel);
   return zoneInfo?.zoneToLots?.get(zoneNo) || new Set();
 }

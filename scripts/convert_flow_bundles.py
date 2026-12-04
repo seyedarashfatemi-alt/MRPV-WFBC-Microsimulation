@@ -8,13 +8,61 @@ from pathlib import Path
 DATA = Path(r"C:\Users\ArashFatemi\my-map-app\MRPV\public\data")
 
 FILES = {
-    "AM": {
+    ("base", "AM"): {
+        "weg": DATA / "WFBC_AM_Base.weg",
+        "bew": DATA / "WFBC_AM_Base.bew",
+        "out": DATA / "flowbundle_AM_base.json",
+        "hour_offset": 4,
+    },
+    ("base", "PM"): {
+        "weg": DATA / "WFBC_PM_Base.weg",
+        "bew": DATA / "WFBC_PM_Base.bew",
+        "out": DATA / "flowbundle_PM_base.json",
+        "hour_offset": 13,
+    },
+    ("opt3", "AM"): {
+        "weg": DATA / "WFBC_AM_2036_Option3_018.weg",
+        "bew": DATA / "WFBC_AM_2036_Option3_018.bew",
+        "out": DATA / "flowbundle_AM_opt3.json",
+        "hour_offset": 4,
+    },
+    ("opt3", "PM"): {
+        "weg": DATA / "WFBC_PM_2036_Option3_022.weg",
+        "bew": DATA / "WFBC_PM_2036_Option3_022.bew",
+        "out": DATA / "flowbundle_PM_opt3.json",
+        "hour_offset": 13,
+    },
+    ("opt3a", "AM"): {
+        "weg": DATA / "WFBC_AM_2036_Option3a_002.weg",
+        "bew": DATA / "WFBC_AM_2036_Option3a_002.bew",
+        "out": DATA / "flowbundle_AM_opt3a.json",
+        "hour_offset": 4,
+    },
+    ("opt3a", "PM"): {
+        "weg": DATA / "WFBC_PM_2036_Option3a_019.weg",
+        "bew": DATA / "WFBC_PM_2036_Option3a_019.bew",
+        "out": DATA / "flowbundle_PM_opt3a.json",
+        "hour_offset": 13,
+    },
+    ("opt3b", "AM"): {
+        "weg": DATA / "WFBC_AM_2036_Option3b_018.weg",
+        "bew": DATA / "WFBC_AM_2036_Option3b_018.bew",
+        "out": DATA / "flowbundle_AM_opt3b.json",
+        "hour_offset": 4,
+    },
+    ("opt3b", "PM"): {
+        "weg": DATA / "WFBC_PM_2036_Option3b_012.weg",
+        "bew": DATA / "WFBC_PM_2036_Option3b_012.bew",
+        "out": DATA / "flowbundle_PM_opt3b.json",
+        "hour_offset": 13,
+    },
+    ("opt4a", "AM"): {
         "weg": DATA / "WFBC_AM_2036_Option4a.weg",
         "bew": DATA / "WFBC_AM_2036_Option4a.bew",
         "out": DATA / "flowbundle_AM_opt4a.json",
         "hour_offset": 4,
     },
-    "PM": {
+    ("opt4a", "PM"): {
         "weg": DATA / "WFBC_PM_2036_Option4a.weg",
         "bew": DATA / "WFBC_PM_2036_Option4a.bew",
         "out": DATA / "flowbundle_PM_opt4a.json",
@@ -69,7 +117,7 @@ def interval_label(idx: int, eval_int: int, hour_offset: int) -> str:
     return f"{fmt(start_h)}-{fmt(end_h)}"
 
 
-def convert(period: str, cfg: dict) -> None:
+def convert(scenario: str, period: str, cfg: dict) -> None:
     weg_sections = read_sections(cfg["weg"])
     bew_sections = read_sections(cfg["bew"])
 
@@ -150,6 +198,7 @@ def convert(period: str, cfg: dict) -> None:
     ]
 
     out = {
+        "scenario": scenario,
         "period": period,
         "evalIntSec": eval_int,
         "hourOffset": cfg["hour_offset"],
@@ -163,11 +212,11 @@ def convert(period: str, cfg: dict) -> None:
     cfg["out"].write_text(json.dumps(out, separators=(",", ":")), encoding="utf-8")
     size_kb = cfg["out"].stat().st_size / 1024
     print(
-        f"{period}: paths={len(paths)} edges={len(edges)} lots={len(parking)} "
+        f"{scenario} {period}: paths={len(paths)} edges={len(edges)} lots={len(parking)} "
         f"intervals={n_intervals} -> {cfg['out'].name} ({size_kb:.0f} KB)"
     )
 
 
 if __name__ == "__main__":
-    for period, cfg in FILES.items():
-        convert(period, cfg)
+    for (scenario, period), cfg in FILES.items():
+        convert(scenario, period, cfg)

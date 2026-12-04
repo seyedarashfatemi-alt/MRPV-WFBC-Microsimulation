@@ -18,6 +18,17 @@ import {
 mapboxgl.accessToken =
   'pk.eyJ1IjoiYXJhc2hjYyIsImEiOiJjbWhqeDFicjIxaHoyMmtxM3A1anphZG5vIn0.Hc43_oK4F3uS1k-LASpBMg';
 
+const SCENARIOS = [
+  { id: 'base', label: 'Base' },
+  { id: 'opt1', label: '2036 Option 1' },
+  { id: 'opt3', label: '2036 Option 3' },
+  { id: 'opt3a', label: '2036 Option 3a' },
+  { id: 'opt3b', label: '2036 Option 3b' },
+  { id: 'opt4a', label: '2036 Option 4a' },
+];
+
+const FLOW_BUNDLE_SCENARIOS = new Set(['base', 'opt3', 'opt3a', 'opt3b', 'opt4a']);
+
 const ProjectsMap = ({ onLogout, userEmail }) => {
   const mapRef = useRef(null);
   const mapContainerRef = useRef(null);
@@ -642,7 +653,15 @@ const nodePMFile = selectedScenario === 'base'
       map.once('style.load', handleStyleLoad);
     }
 
+    const resizeObserver = new ResizeObserver(() => {
+      map.resize();
+    });
+    if (mapContainerRef.current) {
+      resizeObserver.observe(mapContainerRef.current);
+    }
+
     return () => {
+      resizeObserver.disconnect();
       map.off('zoomend', handleZoomForTurnBoxes);
       clearNodeMarkers();
       map.remove();
@@ -1288,16 +1307,18 @@ const nodePMFile = selectedScenario === 'base'
     linkGeomIndexRef.current = indexLinkGeometries(linksGeoJSON);
   }, [linksGeoJSON]);
 
-  // Latent demand is Opt4a-only
+  // Latent demand is Opt4a-only; flow bundles are available for scenarios with .weg/.bew exports
   useEffect(() => {
     if (selectedScenario !== 'opt4a') setShowLatentDemand(false);
+    if (!FLOW_BUNDLE_SCENARIOS.has(selectedScenario)) setShowFlowBundle(false);
+    setSelectedFlowLinks([]);
   }, [selectedScenario]);
 
-  // Load zone↔lot mapping + DEMLATENT (Opt4a AM/PM exports)
+  // Load zone↔lot mapping + DEMLATENT
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (selectedScenario !== 'opt4a') {
+      if (!FLOW_BUNDLE_SCENARIOS.has(selectedScenario)) {
         setZoneInfo(null);
         return;
       }
@@ -1322,20 +1343,18 @@ const nodePMFile = selectedScenario === 'base'
     };
   }, [BASE_URL, timePeriod, selectedScenario]);
 
-  // Load flow-bundle JSON (Opt4a AM/PM from .weg/.bew)
+  // Load flow-bundle JSON (from .weg/.bew per scenario & peak period)
   useEffect(() => {
-    if (selectedScenario !== 'opt4a') {
+    if (!FLOW_BUNDLE_SCENARIOS.has(selectedScenario)) {
       setFlowBundleData(null);
       return;
     }
     let cancelled = false;
     const load = async () => {
       setFlowBundleLoading(true);
+      setFlowBundleData(null);
       try {
-        const file =
-          timePeriod === 'AM'
-            ? `${BASE_URL}data/flowbundle_AM_opt4a.json`
-            : `${BASE_URL}data/flowbundle_PM_opt4a.json`;
+        const file = `${BASE_URL}data/flowbundle_${timePeriod}_${selectedScenario}.json`;
         const res = await fetch(file);
         if (!res.ok) throw new Error(`Flow bundle file not found: ${file}`);
         const json = await res.json();
@@ -1554,18 +1573,31 @@ const nodePMFile = selectedScenario === 'base'
       ? sumMatchingPathVolume(flowBundleData, pathFilter)
       : null;
 
+    const percentBaseVol = showSelectLinkPercent
+      ? useSelectLink
+        ? selectLinkBaseVol
+        : sumMatchingPathVolume(flowBundleData, {
+            fromLots: flowMode === 'od' ? fromLots : 'all',
+            toLots: flowMode === 'od' ? toLots : 'all',
+            intervalIndexes,
+          })
+      : null;
+
     const geo = useSelectLink || flowMode === 'od'
       ? linkVolumesToGeoJSON(linkVol, linkGeomIndexRef.current, {
           percentBase:
-            useSelectLink && showSelectLinkPercent && selectLinkBaseVol > 0
-              ? selectLinkBaseVol
-              : null,
-          percentOnly: useSelectLink && showSelectLinkPercent,
+            showSelectLinkPercent && percentBaseVol > 0 ? percentBaseVol : null,
+          percentOnly: showSelectLinkPercent,
         })
       : edgeVolumesToGeoJSON(
           flowBundleData,
           intervalIndexes,
-          linkGeomIndexRef.current
+          linkGeomIndexRef.current,
+          {
+            percentBase:
+              showSelectLinkPercent && percentBaseVol > 0 ? percentBaseVol : null,
+            percentOnly: showSelectLinkPercent,
+          }
         );
     map.getSource('flow-bundle').setData(geo);
 
@@ -1786,10 +1818,17 @@ const nodePMFile = selectedScenario === 'base'
     }
   }, [selectedTimeInt, allMovements, mapLoaded]);
 
+  const hasFlowBundle = FLOW_BUNDLE_SCENARIOS.has(selectedScenario);
+  const selectedScenarioLabel =
+    SCENARIOS.find((s) => s.id === selectedScenario)?.label || 'Unknown Scenario';
+  const unmappedFlowLots = flowBundleData
+    ? flowBundleData.parkingLots.filter((lot) => !zoneInfo?.lotToZone?.has(lot))
+    : [];
+
   return (
     <div style={{ width: '100%', height: '100vh', position: 'relative' }}>
       <div ref={mapContainerRef} style={{ width: '100%', height: '100%' }} />
-      
+
       <div style={{
         position: 'absolute',
         top: '20px',
@@ -1797,6 +1836,8 @@ const nodePMFile = selectedScenario === 'base'
         display: 'flex',
         flexDirection: 'column',
         gap: '10px',
+        maxHeight: 'calc(100vh - 40px)',
+        overflowY: 'auto',
         zIndex: 1
       }}>
         <div style={{
@@ -1820,104 +1861,27 @@ const nodePMFile = selectedScenario === 'base'
               Scenario
             </h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <button
-                onClick={() => setSelectedScenario('base')}
-                style={{
-                  padding: '8px 16px',
-                  background: selectedScenario === 'base' ? '#3b82f6' : 'white',
-                  color: selectedScenario === 'base' ? 'white' : '#333',
-                  border: '1px solid #ddd',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontWeight: selectedScenario === 'base' ? 'bold' : 'normal',
-                  transition: 'all 0.2s',
-                }}
-              >
-                Base
-              </button>
-              <button
-                onClick={() => setSelectedScenario('opt1')}
-                style={{
-                  padding: '8px 16px',
-                  background: selectedScenario === 'opt1' ? '#3b82f6' : 'white',
-                  color: selectedScenario === 'opt1' ? 'white' : '#333',
-                  border: '1px solid #ddd',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontWeight: selectedScenario === 'opt1' ? 'bold' : 'normal',
-                  transition: 'all 0.2s',
-                }}
-              >
-                2036 Option 1
-              </button>
-              <button
-                onClick={() => setSelectedScenario('opt3')}
-                style={{
-                  padding: '8px 16px',
-                  background: selectedScenario === 'opt3' ? '#3b82f6' : 'white',
-                  color: selectedScenario === 'opt3' ? 'white' : '#333',
-                  border: '1px solid #ddd',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontWeight: selectedScenario === 'opt3' ? 'bold' : 'normal',
-                  transition: 'all 0.2s',
-                }}
-              >
-                2036 Option 3
-              </button>
-              <button
-                onClick={() => setSelectedScenario('opt3a')}
-                style={{
-                  padding: '8px 16px',
-                  background: selectedScenario === 'opt3a' ? '#3b82f6' : 'white',
-                  color: selectedScenario === 'opt3a' ? 'white' : '#333',
-                  border: '1px solid #ddd',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontWeight: selectedScenario === 'opt3a' ? 'bold' : 'normal',
-                  transition: 'all 0.2s',
-                }}
-              >
-                2036 Option 3a
-              </button>      
-              <button
-                onClick={() => setSelectedScenario('opt3b')}
-                style={{
-                  padding: '8px 16px',
-                  background: selectedScenario === 'opt3b' ? '#3b82f6' : 'white',
-                  color: selectedScenario === 'opt3b' ? 'white' : '#333',
-                  border: '1px solid #ddd',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontWeight: selectedScenario === 'opt3b' ? 'bold' : 'normal',
-                  transition: 'all 0.2s',
-                }}
-              >
-                2036 Option 3b
-              </button>     
-              <button
-                onClick={() => setSelectedScenario('opt4a')}
-                style={{
-                  padding: '8px 16px',
-                  background: selectedScenario === 'opt4a' ? '#3b82f6' : 'white',
-                  color: selectedScenario === 'opt4a' ? 'white' : '#333',
-                  border: '1px solid #ddd',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontWeight: selectedScenario === 'opt4a' ? 'bold' : 'normal',
-                  transition: 'all 0.2s',
-                }}
-              >
-                2036 Option 4a
-              </button>          
+              {SCENARIOS.map((scenario) => (
+                <button
+                  key={scenario.id}
+                  onClick={() => setSelectedScenario(scenario.id)}
+                  style={{
+                    padding: '8px 16px',
+                    background: selectedScenario === scenario.id ? '#3b82f6' : 'white',
+                    color: selectedScenario === scenario.id ? 'white' : '#333',
+                    border: '1px solid #ddd',
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    fontSize: '14px',
+                    fontWeight: selectedScenario === scenario.id ? 'bold' : 'normal',
+                    transition: 'all 0.2s',
+                  }}
+                >
+                  {scenario.label}
+                </button>
+              ))}
             </div>
-          </div>          
+          </div>
         </div>
         <div style={{
           background: 'white',
@@ -2069,15 +2033,15 @@ const nodePMFile = selectedScenario === 'base'
             display: 'flex',
             alignItems: 'center',
             gap: '8px',
-            cursor: selectedScenario === 'opt4a' ? 'pointer' : 'not-allowed',
+            cursor: hasFlowBundle ? 'pointer' : 'not-allowed',
             fontSize: '13px',
-            marginBottom: '10px',
-            opacity: selectedScenario === 'opt4a' ? 1 : 0.5,
+            marginBottom: !hasFlowBundle ? '8px' : '0',
+            opacity: hasFlowBundle ? 1 : 0.5,
           }}>
             <input
               type="checkbox"
-              checked={showFlowBundle}
-              disabled={selectedScenario !== 'opt4a'}
+              checked={showFlowBundle && hasFlowBundle}
+              disabled={!hasFlowBundle}
               onChange={(e) => {
                 const on = e.target.checked;
                 setShowFlowBundle(on);
@@ -2087,354 +2051,216 @@ const nodePMFile = selectedScenario === 'base'
               }}
               style={{ width: '16px', height: '16px' }}
             />
-            <span>Show flow bundle (Opt4a)</span>
+            <span>Show flow bundle</span>
           </label>
 
-          {selectedScenario !== 'opt4a' && (
-            <div style={{ fontSize: '12px', color: '#888', marginBottom: '8px' }}>
-              Available for Option 4a only (uses .weg / .bew).
+          {hasFlowBundle && (
+            <div style={{
+              marginTop: '10px',
+              opacity: showFlowBundle ? 1 : 0.5,
+            }}>
+              <div style={{ fontSize: '12px', color: '#555', marginBottom: '6px' }}>
+                Display as
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  type="button"
+                  disabled={!showFlowBundle}
+                  onClick={() => setShowSelectLinkPercent(false)}
+                  style={{
+                    padding: '6px 12px',
+                    background: !showSelectLinkPercent ? '#3b82f6' : 'white',
+                    color: !showSelectLinkPercent ? 'white' : '#333',
+                    border: '1px solid #ddd',
+                    borderRadius: '4px',
+                    cursor: showFlowBundle ? 'pointer' : 'not-allowed',
+                    fontSize: '13px',
+                    fontWeight: !showSelectLinkPercent ? 'bold' : 'normal',
+                    transition: 'all 0.2s',
+                    flex: 1,
+                  }}
+                >
+                  Number
+                </button>
+                <button
+                  type="button"
+                  disabled={!showFlowBundle}
+                  onClick={() => setShowSelectLinkPercent(true)}
+                  style={{
+                    padding: '6px 12px',
+                    background: showSelectLinkPercent ? '#3b82f6' : 'white',
+                    color: showSelectLinkPercent ? 'white' : '#333',
+                    border: '1px solid #ddd',
+                    borderRadius: '4px',
+                    cursor: showFlowBundle ? 'pointer' : 'not-allowed',
+                    fontSize: '13px',
+                    fontWeight: showSelectLinkPercent ? 'bold' : 'normal',
+                    transition: 'all 0.2s',
+                    flex: 1,
+                  }}
+                >
+                  %
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={!showFlowBundle || selectedFlowLinks.length === 0}
+                onClick={() => setSelectedFlowLinks([])}
+                style={{
+                  marginTop: '8px',
+                  width: '100%',
+                  padding: '6px 12px',
+                  background:
+                    showFlowBundle && selectedFlowLinks.length > 0 ? '#ef4444' : 'white',
+                  color:
+                    showFlowBundle && selectedFlowLinks.length > 0 ? 'white' : '#666',
+                  border:
+                    showFlowBundle && selectedFlowLinks.length > 0
+                      ? '1px solid #ef4444'
+                      : '1px solid #ddd',
+                  borderRadius: '4px',
+                  cursor:
+                    showFlowBundle && selectedFlowLinks.length > 0
+                      ? 'pointer'
+                      : 'not-allowed',
+                  fontSize: '13px',
+                  fontWeight:
+                    showFlowBundle && selectedFlowLinks.length > 0 ? '600' : 'normal',
+                  opacity:
+                    showFlowBundle && selectedFlowLinks.length > 0 ? 1 : 0.6,
+                  transition: 'all 0.2s',
+                }}
+              >
+                Clear selection
+                {selectedFlowLinks.length > 0 ? ` (${selectedFlowLinks.length})` : ''}
+              </button>
+
+              {showFlowBundle && (
+                <div style={{
+                  marginTop: '10px',
+                  fontSize: '12px',
+                  color: '#555',
+                  background: '#ffffff',
+                  borderRadius: '4px',
+                  padding: '8px',
+                  border: '1px solid #ddd6fe',
+                }}>
+                  <div style={{ fontWeight: 600, marginBottom: '4px', color: '#5b21b6' }}>
+                    Select links
+                  </div>
+                  <div style={{ marginBottom: '6px' }}>
+                    Click links to add/remove. Selected links highlight in purple.
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', marginBottom: '8px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setLinkSelectMode('and')}
+                      style={{
+                        flex: 1,
+                        padding: '5px',
+                        fontSize: '12px',
+                        border: linkSelectMode === 'and' ? '1px solid #93c5fd' : '1px solid #ddd',
+                        borderRadius: '4px',
+                        cursor: 'pointer',
+                        background: linkSelectMode === 'and' ? '#dbeafe' : 'white',
+                        color: linkSelectMode === 'and' ? '#1e40af' : '#333',
+                        fontWeight: linkSelectMode === 'and' ? 'bold' : 'normal',
+                      }}
+                    >
+                      AND
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLinkSelectMode('or')}
+                      style={{
+                        flex: 1,
+                        padding: '5px',
+                        fontSize: '12px',
+                        border: linkSelectMode === 'or' ? '1px solid #93c5fd' : '1px solid #ddd',
+                        borderRadius: '4px',
+                        cursor: 'pointer',
+                        background: linkSelectMode === 'or' ? '#dbeafe' : 'white',
+                        color: linkSelectMode === 'or' ? '#1e40af' : '#333',
+                        fontWeight: linkSelectMode === 'or' ? 'bold' : 'normal',
+                      }}
+                    >
+                      OR
+                    </button>
+                  </div>
+                  <div style={{ marginBottom: '6px', color: '#6b7280', fontSize: '11px' }}>
+                    {linkSelectMode === 'and'
+                      ? 'AND: paths must use every selected link'
+                      : 'OR: paths that use any selected link'}
+                  </div>
+                  {selectedFlowLinks.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      {flowBundleStats.selectLinkBaseVol != null && (
+                        <div style={{ marginBottom: '4px' }}>
+                          Selected traffic:{' '}
+                          <strong>{flowBundleStats.selectLinkBaseVol.toLocaleString()}</strong>
+                        </div>
+                      )}
+                      {selectedFlowLinks.map((linkNo) => {
+                        const abs = flowBundleStats.selectedLinkVols?.[linkNo];
+                        const base = flowBundleStats.selectLinkBaseVol;
+                        const pct =
+                          abs != null && base > 0
+                            ? Math.round((abs / base) * 1000) / 10
+                            : null;
+                        return (
+                        <div
+                          key={linkNo}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '6px',
+                          }}
+                        >
+                          <span>
+                            Link <strong>{linkNo}</strong>
+                            {abs != null && (
+                              <>
+                                {' '}— {abs.toLocaleString()}
+                                {showSelectLinkPercent && pct != null && <> ({pct}%)</>}
+                              </>
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedFlowLinks((prev) => prev.filter((n) => n !== linkNo))
+                            }
+                            style={{
+                              border: 'none',
+                              background: 'transparent',
+                              cursor: 'pointer',
+                              color: '#5b21b6',
+                              fontSize: '12px',
+                              padding: '0 2px',
+                            }}
+                            title="Remove link"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                        );
+                      })}
+                      <div>
+                        Paths ({linkSelectMode.toUpperCase()}): {flowBundleStats.paths}
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ color: '#78716c' }}>No links selected</div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          {showFlowBundle && selectedScenario === 'opt4a' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {flowBundleLoading && (
-                <div style={{ fontSize: '12px', color: '#666' }}>Loading paths…</div>
-              )}
-              {!flowBundleLoading && !flowBundleData && (
-                <div style={{ fontSize: '12px', color: '#b91c1c' }}>
-                  Flow bundle JSON missing. Run convert_flow_bundles.py.
-                </div>
-              )}
-              {flowBundleData && (
-                <>
-                  <div style={{ display: 'flex', gap: '6px' }}>
-                    <button
-                      type="button"
-                      onClick={() => setFlowMode('od')}
-                      style={{
-                        flex: 1,
-                        padding: '6px',
-                        fontSize: '12px',
-                        border: '1px solid #ddd',
-                        borderRadius: '4px',
-                        cursor: 'pointer',
-                        background: flowMode === 'od' ? '#1A5A7A' : 'white',
-                        color: flowMode === 'od' ? 'white' : '#333',
-                        fontWeight: flowMode === 'od' ? 'bold' : 'normal',
-                      }}
-                    >
-                      OD paths
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFlowMode('network')}
-                      style={{
-                        flex: 1,
-                        padding: '6px',
-                        fontSize: '12px',
-                        border: '1px solid #ddd',
-                        borderRadius: '4px',
-                        cursor: 'pointer',
-                        background: flowMode === 'network' ? '#C44E1A' : 'white',
-                        color: flowMode === 'network' ? 'white' : '#333',
-                        fontWeight: flowMode === 'network' ? 'bold' : 'normal',
-                      }}
-                    >
-                      Network (.bew)
-                    </button>
-                  </div>
-
-                  {flowMode === 'od' && (
-                    <>
-                      <label style={{ fontSize: '12px', color: '#555' }}>
-                        From zone
-                        <select
-                          value={flowFromZone}
-                          onChange={(e) => setFlowFromZone(e.target.value)}
-                          style={{
-                            display: 'block',
-                            width: '100%',
-                            marginTop: '4px',
-                            padding: '6px',
-                            borderRadius: '4px',
-                            border: '1px solid #ddd',
-                            fontSize: '13px',
-                          }}
-                        >
-                          <option value="all">All origin zones</option>
-                          {(zoneInfo?.zones || [])
-                            .filter((z) =>
-                              z.lots.some((lot) => flowBundleData.parkingLots.includes(lot))
-                            )
-                            .map((z) => (
-                            <option key={`from-z-${z.no}`} value={z.no}>
-                              Zone {z.no}{z.name && z.name !== String(z.no) ? ` (${z.name})` : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label style={{ fontSize: '12px', color: '#555' }}>
-                        To zone
-                        <select
-                          value={flowToZone}
-                          onChange={(e) => setFlowToZone(e.target.value)}
-                          style={{
-                            display: 'block',
-                            width: '100%',
-                            marginTop: '4px',
-                            padding: '6px',
-                            borderRadius: '4px',
-                            border: '1px solid #ddd',
-                            fontSize: '13px',
-                          }}
-                        >
-                          <option value="all">All destination zones</option>
-                          {(zoneInfo?.zones || [])
-                            .filter((z) =>
-                              z.lots.some((lot) => flowBundleData.parkingLots.includes(lot))
-                            )
-                            .map((z) => (
-                            <option key={`to-z-${z.no}`} value={z.no}>
-                              Zone {z.no}{z.name && z.name !== String(z.no) ? ` (${z.name})` : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    </>
-                  )}
-
-                  <label style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    cursor: 'pointer',
-                    fontSize: '12px',
-                    color: '#555',
-                    padding: '6px 8px',
-                    background: '#f8fafc',
-                    borderRadius: '4px',
-                    border: '1px solid #e2e8f0',
-                  }}>
-                    <input
-                      type="checkbox"
-                      checked={showZoneLabels}
-                      onChange={(e) => setShowZoneLabels(e.target.checked)}
-                      style={{ width: '14px', height: '14px' }}
-                    />
-                    <span>Show zone numbers</span>
-                  </label>
-
-                  <label style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    cursor: 'pointer',
-                    fontSize: '12px',
-                    color: '#555',
-                  }}>
-                    <input
-                      type="checkbox"
-                      checked={showFlowVolumeLabels}
-                      onChange={(e) => setShowFlowVolumeLabels(e.target.checked)}
-                      style={{ width: '14px', height: '14px' }}
-                    />
-                    <span>Show flow bundle volume labels</span>
-                  </label>
-
-                  <label style={{ fontSize: '12px', color: '#555' }}>
-                    Time interval (hourly)
-                    <select
-                      value={flowInterval}
-                      onChange={(e) => setFlowInterval(e.target.value)}
-                      style={{
-                        display: 'block',
-                        width: '100%',
-                        marginTop: '4px',
-                        padding: '6px',
-                        borderRadius: '4px',
-                        border: '1px solid #ddd',
-                        fontSize: '13px',
-                      }}
-                    >
-                      <option value="all">All hours</option>
-                      {buildHourlyIntervals(flowBundleData.intervals).map((iv) => (
-                        <option key={iv.id} value={iv.id}>
-                          {iv.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <div style={{
-                    fontSize: '12px',
-                    color: '#555',
-                    background: '#f5f3ff',
-                    borderRadius: '4px',
-                    padding: '8px',
-                    border: '1px solid #ddd6fe',
-                  }}>
-                    <div style={{ fontWeight: 600, marginBottom: '4px', color: '#5b21b6' }}>
-                      Select links
-                    </div>
-                    <div style={{ marginBottom: '6px' }}>
-                      Click links to add/remove. Selected links highlight in purple.
-                    </div>
-                    <div style={{ display: 'flex', gap: '6px', marginBottom: '8px' }}>
-                      <button
-                        type="button"
-                        onClick={() => setLinkSelectMode('and')}
-                        style={{
-                          flex: 1,
-                          padding: '5px',
-                          fontSize: '12px',
-                          border: '1px solid #ddd',
-                          borderRadius: '4px',
-                          cursor: 'pointer',
-                          background: linkSelectMode === 'and' ? '#7c3aed' : 'white',
-                          color: linkSelectMode === 'and' ? 'white' : '#333',
-                          fontWeight: linkSelectMode === 'and' ? 'bold' : 'normal',
-                        }}
-                      >
-                        AND
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setLinkSelectMode('or')}
-                        style={{
-                          flex: 1,
-                          padding: '5px',
-                          fontSize: '12px',
-                          border: '1px solid #ddd',
-                          borderRadius: '4px',
-                          cursor: 'pointer',
-                          background: linkSelectMode === 'or' ? '#7c3aed' : 'white',
-                          color: linkSelectMode === 'or' ? 'white' : '#333',
-                          fontWeight: linkSelectMode === 'or' ? 'bold' : 'normal',
-                        }}
-                      >
-                        OR
-                      </button>
-                    </div>
-                    <div style={{ marginBottom: '6px', color: '#6b7280', fontSize: '11px' }}>
-                      {linkSelectMode === 'and'
-                        ? 'AND: paths must use every selected link'
-                        : 'OR: paths that use any selected link'}
-                    </div>
-                    <label style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      cursor: selectedFlowLinks.length ? 'pointer' : 'not-allowed',
-                      fontSize: '12px',
-                      color: selectedFlowLinks.length ? '#555' : '#9ca3af',
-                      marginBottom: '8px',
-                      opacity: selectedFlowLinks.length ? 1 : 0.7,
-                    }}>
-                      <input
-                        type="checkbox"
-                        checked={showSelectLinkPercent}
-                        disabled={selectedFlowLinks.length === 0}
-                        onChange={(e) => setShowSelectLinkPercent(e.target.checked)}
-                        style={{ width: '14px', height: '14px' }}
-                      />
-                      <span>Show volume as % of selected traffic</span>
-                    </label>
-                    {selectedFlowLinks.length > 0 ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        {flowBundleStats.selectLinkBaseVol != null && (
-                          <div style={{ marginBottom: '4px' }}>
-                            Selected traffic:{' '}
-                            <strong>{flowBundleStats.selectLinkBaseVol.toLocaleString()}</strong>
-                          </div>
-                        )}
-                        {selectedFlowLinks.map((linkNo) => {
-                          const abs = flowBundleStats.selectedLinkVols?.[linkNo];
-                          const base = flowBundleStats.selectLinkBaseVol;
-                          const pct =
-                            abs != null && base > 0
-                              ? Math.round((abs / base) * 1000) / 10
-                              : null;
-                          return (
-                          <div
-                            key={linkNo}
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              gap: '6px',
-                            }}
-                          >
-                            <span>
-                              Link <strong>{linkNo}</strong>
-                              {abs != null && (
-                                <>
-                                  {' '}— {abs.toLocaleString()}
-                                  {showSelectLinkPercent && pct != null && <> ({pct}%)</>}
-                                </>
-                              )}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSelectedFlowLinks((prev) => prev.filter((n) => n !== linkNo))
-                              }
-                              style={{
-                                border: 'none',
-                                background: 'transparent',
-                                cursor: 'pointer',
-                                color: '#5b21b6',
-                                fontSize: '12px',
-                                padding: '0 2px',
-                              }}
-                              title="Remove link"
-                            >
-                              ✕
-                            </button>
-                          </div>
-                          );
-                        })}
-                        <div>
-                          Paths ({linkSelectMode.toUpperCase()}): {flowBundleStats.paths}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedFlowLinks([])}
-                          style={{
-                            marginTop: '4px',
-                            padding: '5px 8px',
-                            fontSize: '12px',
-                            border: '1px solid #ddd',
-                            borderRadius: '4px',
-                            background: 'white',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          Clear selection
-                        </button>
-                      </div>
-                    ) : (
-                      <div style={{ color: '#78716c' }}>No links selected</div>
-                    )}
-                  </div>
-
-                  <div style={{
-                    fontSize: '12px',
-                    color: '#444',
-                    background: '#f8fafc',
-                    borderRadius: '4px',
-                    padding: '8px',
-                    border: '1px solid #e2e8f0',
-                  }}>
-                    <div>{flowMode === 'network' && selectedFlowLinks.length === 0 ? 'Edges' : 'Links'} drawn: {flowBundleStats.links}</div>
-                    <div>Total volume: {flowBundleStats.totalVol.toLocaleString()}</div>
-                    {(flowMode === 'od' || selectedFlowLinks.length > 0) && (
-                      <div>Matching paths: {flowBundleStats.paths}</div>
-                    )}
-                  </div>
-
-                </>
-              )}
+          {!hasFlowBundle && (
+            <div style={{ fontSize: '12px', color: '#888' }}>
+              Available for Base, Option 3, 3a, 3b &amp; 4a (uses .weg / .bew).
             </div>
           )}
         </div>
@@ -2490,7 +2316,7 @@ const nodePMFile = selectedScenario === 'base'
  Western Freeway Bussiness Case
         </div>
         <h3 style={{ margin: '0 0 10px 0', fontSize: '16px', fontWeight: 'bold', borderBottom: '1px solid rgba(14, 10, 10, 1)', paddingBottom: '10px' }}>
-          {selectedScenario === 'base' ? 'Base' : selectedScenario === 'opt1' ? '2036 Option 1': selectedScenario === 'opt3' ? '2036 Option 3' : selectedScenario === 'opt3a' ? '2036 Option 3a' : selectedScenario === 'opt3b' ? '2036 Option 3b' : selectedScenario === 'opt4a' ? '2036 Option 4a': 'Unknown Scenario'} - {timePeriod} Hourly Demand
+          {SCENARIOS.find((s) => s.id === selectedScenario)?.label || 'Unknown Scenario'} - {timePeriod} Hourly Demand
         </h3>
         <h3 style={{ margin: '0 0 10px 0', fontSize: '16px', fontWeight: 'bold' }}>
           Time Intervals
@@ -2545,6 +2371,240 @@ const nodePMFile = selectedScenario === 'base'
         </div>
       </div>
       
+      {showFlowBundle && hasFlowBundle && (
+        <div className="flow-bundle-bottom-panel">
+          <div className="flow-bundle-bottom-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0, fontSize: '14px', fontWeight: 'bold', color: '#1e293b' }}>
+                Flow Bundle ({selectedScenarioLabel})
+              </h3>
+              {flowBundleData && (
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    type="button"
+                    onClick={() => setFlowMode('od')}
+                    style={{
+                      padding: '5px 12px',
+                      fontSize: '12px',
+                      border: '1px solid #ddd',
+                      borderRadius: '4px',
+                      cursor: 'pointer',
+                      background: flowMode === 'od' ? '#1A5A7A' : 'white',
+                      color: flowMode === 'od' ? 'white' : '#333',
+                      fontWeight: flowMode === 'od' ? 'bold' : 'normal',
+                    }}
+                  >
+                    OD paths
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFlowMode('network')}
+                    style={{
+                      padding: '5px 12px',
+                      fontSize: '12px',
+                      border: '1px solid #ddd',
+                      borderRadius: '4px',
+                      cursor: 'pointer',
+                      background: flowMode === 'network' ? '#C44E1A' : 'white',
+                      color: flowMode === 'network' ? 'white' : '#333',
+                      fontWeight: flowMode === 'network' ? 'bold' : 'normal',
+                    }}
+                  >
+                    Network (.bew)
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowFlowBundle(false);
+                setSelectedFlowLinks([]);
+              }}
+              style={{
+                border: '1px solid #e2e8f0',
+                background: '#f8fafc',
+                color: '#475569',
+                borderRadius: '4px',
+                cursor: 'pointer',
+                fontSize: '12px',
+                padding: '4px 8px',
+                fontWeight: 600,
+              }}
+              title="Close Flow Bundle"
+            >
+              ✕
+            </button>
+          </div>
+
+          {flowBundleLoading && (
+            <div style={{ fontSize: '12px', color: '#666' }}>Loading paths…</div>
+          )}
+          {!flowBundleLoading && !flowBundleData && (
+            <div style={{ fontSize: '12px', color: '#b91c1c' }}>
+              Flow bundle JSON missing. Run convert_flow_bundles.py.
+            </div>
+          )}
+          {flowBundleData && (
+            <div className="flow-bundle-bottom-grid">
+              <div className="flow-bundle-col">
+                {flowMode === 'od' && (
+                  <>
+                    <label style={{ fontSize: '12px', color: '#555' }}>
+                      From zone
+                      <select
+                        value={flowFromZone}
+                        onChange={(e) => setFlowFromZone(e.target.value)}
+                        style={{
+                          display: 'block',
+                          width: '100%',
+                          marginTop: '4px',
+                          padding: '6px',
+                          borderRadius: '4px',
+                          border: '1px solid #ddd',
+                          fontSize: '13px',
+                        }}
+                      >
+                        <option value="all">All origin zones</option>
+                        {(zoneInfo?.zones || [])
+                          .filter((z) =>
+                            z.lots.some((lot) => flowBundleData.parkingLots.includes(lot))
+                          )
+                          .map((z) => (
+                          <option key={`from-z-${z.no}`} value={z.no}>
+                            Zone {z.no}{z.name && z.name !== String(z.no) ? ` (${z.name})` : ''}
+                          </option>
+                        ))}
+                        {unmappedFlowLots.map((lot) => (
+                          <option key={`from-lot-${lot}`} value={`lot:${lot}`}>
+                            Parking Lot {lot}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label style={{ fontSize: '12px', color: '#555' }}>
+                      To zone
+                      <select
+                        value={flowToZone}
+                        onChange={(e) => setFlowToZone(e.target.value)}
+                        style={{
+                          display: 'block',
+                          width: '100%',
+                          marginTop: '4px',
+                          padding: '6px',
+                          borderRadius: '4px',
+                          border: '1px solid #ddd',
+                          fontSize: '13px',
+                        }}
+                      >
+                        <option value="all">All destination zones</option>
+                        {(zoneInfo?.zones || [])
+                          .filter((z) =>
+                            z.lots.some((lot) => flowBundleData.parkingLots.includes(lot))
+                          )
+                          .map((z) => (
+                          <option key={`to-z-${z.no}`} value={z.no}>
+                            Zone {z.no}{z.name && z.name !== String(z.no) ? ` (${z.name})` : ''}
+                          </option>
+                        ))}
+                        {unmappedFlowLots.map((lot) => (
+                          <option key={`to-lot-${lot}`} value={`lot:${lot}`}>
+                            Parking Lot {lot}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
+
+                <label style={{ fontSize: '12px', color: '#555' }}>
+                  Time interval (hourly)
+                  <select
+                    value={flowInterval}
+                    onChange={(e) => setFlowInterval(e.target.value)}
+                    style={{
+                      display: 'block',
+                      width: '100%',
+                      marginTop: '4px',
+                      padding: '6px',
+                      borderRadius: '4px',
+                      border: '1px solid #ddd',
+                      fontSize: '13px',
+                    }}
+                  >
+                    <option value="all">All hours</option>
+                    {buildHourlyIntervals(flowBundleData.intervals).map((iv) => (
+                      <option key={iv.id} value={iv.id}>
+                        {iv.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="flow-bundle-col">
+                <label style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  cursor: 'pointer',
+                  fontSize: '12px',
+                  color: '#555',
+                  padding: '6px 8px',
+                  background: '#f8fafc',
+                  borderRadius: '4px',
+                  border: '1px solid #e2e8f0',
+                }}>
+                  <input
+                    type="checkbox"
+                    checked={showZoneLabels}
+                    onChange={(e) => setShowZoneLabels(e.target.checked)}
+                    style={{ width: '14px', height: '14px' }}
+                  />
+                  <span>Show zone numbers</span>
+                </label>
+
+                <label style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  cursor: 'pointer',
+                  fontSize: '12px',
+                  color: '#555',
+                  padding: '6px 8px',
+                  background: '#f8fafc',
+                  borderRadius: '4px',
+                  border: '1px solid #e2e8f0',
+                }}>
+                  <input
+                    type="checkbox"
+                    checked={showFlowVolumeLabels}
+                    onChange={(e) => setShowFlowVolumeLabels(e.target.checked)}
+                    style={{ width: '14px', height: '14px' }}
+                  />
+                  <span>Show flow bundle volume labels</span>
+                </label>
+
+                <div style={{
+                  fontSize: '12px',
+                  color: '#444',
+                  background: '#f8fafc',
+                  borderRadius: '4px',
+                  padding: '8px',
+                  border: '1px solid #e2e8f0',
+                }}>
+                  <div>{flowMode === 'network' && selectedFlowLinks.length === 0 ? 'Edges' : 'Links'} drawn: {flowBundleStats.links}</div>
+                  <div>Total volume: {flowBundleStats.totalVol.toLocaleString()}</div>
+                  {(flowMode === 'od' || selectedFlowLinks.length > 0) && (
+                    <div>Matching paths: {flowBundleStats.paths}</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {selectedMovements.length > 0 && (
         <div style={{
           position: 'absolute',
